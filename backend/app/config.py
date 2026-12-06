@@ -86,6 +86,10 @@ class Settings(BaseSettings):
     web_search_cache_ttl_seconds: int = Field(default=900, alias="WEB_SEARCH_CACHE_TTL_SECONDS")
     intent_router_model: str = Field(default="qwen/qwen3.8-27b", alias="INTENT_ROUTER_MODEL")
 
+    # GitHub MCP Integration (Per-User Encrypted PAT Vault)
+    github_mcp_enabled: bool = Field(default=True, alias="GITHUB_MCP_ENABLED")
+    github_encryption_key: Optional[str] = Field(default=None, alias="GITHUB_ENCRYPTION_KEY")
+
     @property
     def allowed_cors_origins(self) -> list[str]:
         """Parse comma-separated CORS origins or allow all in debug mode."""

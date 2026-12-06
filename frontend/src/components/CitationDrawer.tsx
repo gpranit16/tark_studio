@@ -4,6 +4,7 @@ import {
   BookOpen,
   FileText,
   Globe,
+  GitBranch,
   ExternalLink,
   Copy,
   Check,
@@ -59,6 +60,8 @@ export function CitationDrawer({
   if (!isOpen || citations.length === 0) return null;
 
   const currentCitation = citations[currentIndex] || citations[0];
+  const isGitHubCitation = currentCitation.source_type === 'github';
+  const isExternalCitation = (currentCitation.source_type === 'web' || isGitHubCitation) && !!currentCitation.url;
 
   const handleCopyExcerpt = async () => {
     if (!currentCitation?.excerpt) return;
@@ -161,7 +164,9 @@ export function CitationDrawer({
           <div className="p-3.5 sm:p-4 rounded-lg bg-[#20271F] border border-[#394336] space-y-2.5 shadow-sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                {currentCitation.source_type === 'web' ? (
+                {isGitHubCitation ? (
+                  <GitBranch size={15} className="text-[#E59A64] flex-shrink-0" />
+                ) : currentCitation.source_type === 'web' ? (
                   <Globe size={15} className="text-[#E59A64] flex-shrink-0" />
                 ) : (
                   <FileText size={15} className="text-[#E59A64] flex-shrink-0" />
@@ -171,14 +176,14 @@ export function CitationDrawer({
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
-                {currentCitation.source_type === 'web' && currentCitation.url ? (
+                {isExternalCitation && currentCitation.url ? (
                   <a
                     href={currentCitation.url}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono bg-[#10130F] border border-ember-copper/60 text-[#E59A64] hover:bg-ember-copper hover:text-[#10130F] transition-colors font-medium"
                   >
-                    <span>Open Source</span>
+                    <span>{isGitHubCitation ? 'Open on GitHub' : 'Open Source'}</span>
                     <ExternalLink size={11} />
                   </a>
                 ) : (
@@ -206,7 +211,9 @@ export function CitationDrawer({
             <div className="flex items-center gap-2 pt-1 text-[10px] font-mono text-[#929B89]">
               <Layers size={11} className="text-[#A5B49A]" />
               <span>
-                {currentCitation.source_type === 'web'
+                {isGitHubCitation
+                  ? 'Pipeline: GitHub MCP (Sanitized Line-Slice & Tool Compactor)'
+                  : currentCitation.source_type === 'web'
                   ? 'Pipeline: LLM Intent Router + Tavily Web Search (Sanitized Grounding)'
                   : 'Pipeline: nomic-embed-text (768d) + PostgreSQL FTS (RRF k=60)'}
               </span>

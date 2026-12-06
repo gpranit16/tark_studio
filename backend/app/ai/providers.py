@@ -1,9 +1,10 @@
 """Model provider abstraction for TARK Studio supporting Groq, Gemini, and Ollama."""
 
+import asyncio
+import json
 import logging
 import re
-import asyncio
-from typing import AsyncGenerator, List, Optional, Callable
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 from groq import AsyncGroq, BadRequestError, RateLimitError
 import ollama
 
@@ -286,3 +287,83 @@ async def get_model_stream(
             yield delta
     else:
         raise ValueError(f"Unsupported model provider: '{resolved}' for model '{model}'")
+
+
+async def complete_with_tools(
+    model: str,
+    messages: List[dict],
+    tools: List[Dict[str, Any]],
+    temperature: float = 0.1,
+    provider: Optional[str] = None,
+    writer: Optional[Callable] = None,
+    timeout_sec: float = 12.0,
+) -> Dict[str, Any]:
+    """Run a single non-streaming tool-planning step across Groq (with resilient model fallback).
+
+    Returns `{"content": str, "tool_calls": [{"id": str, "name": str, "arguments": dict}]}`.
+    """
+    resolved = provider or resolve_provider(model)
+    if resolved != "groq":
+        # Non-Groq cloud tool planning gracefully falls back to configured Groq tool model if available.
+        if settings.groq_api_key:
+            model = "llama-3.3-70b-versatile"
+        else:
+            return {"content": "", "tool_calls": []}
+
+    client = get_groq_client()
+
+    def notify_rate_limit(payload: dict):
+        if writer:
+            writer({"type": "rate_limit", "data": payload})
+
+    await groq_rate_limiter.wait_for_shared_cooldown(on_status=notify_rate_limit)
+
+    candidate_models = [model]
+    for fallback_model in ("llama-3.3-70b-versatile", "qwen/qwen3.8-27b"):
+        if fallback_model not in candidate_models:
+            candidate_models.append(fallback_model)
+
+    last_exc: Optional[Exception] = None
+    for active_model in candidate_models[:2]:
+        try:
+            completion = await client.chat.completions.create(
+                model=active_model,
+                messages=messages,
+                tools=tools,
+                tool_choice="auto",
+                temperature=temperature,
+                max_tokens=700,
+                timeout=timeout_sec,
+            )
+            if hasattr(completion, "response") and hasattr(completion.response, "headers"):
+                groq_rate_limiter.update_from_headers(completion.response.headers)
+
+            msg = completion.choices[0].message
+            parsed_calls: List[Dict[str, Any]] = []
+            for tc in getattr(msg, "tool_calls", None) or []:
+                raw_args = getattr(tc.function, "arguments", "{}") or "{}"
+                try:
+                    args_dict = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except Exception:
+                    args_dict = {}
+                parsed_calls.append({
+                    "id": tc.id,
+                    "name": tc.function.name,
+                    "arguments": args_dict if isinstance(args_dict, dict) else {},
+                })
+            return {"content": (msg.content or "").strip(), "tool_calls": parsed_calls}
+        except BadRequestError as exc:
+            last_exc = exc
+            logger.warning(f"Tool-calling BadRequestError on '{active_model}', trying resilient fallback: {exc}")
+            continue
+        except RateLimitError as rle:
+            last_exc = rle
+            groq_rate_limiter.record_cooldown(2.0)
+            continue
+        except Exception as exc:
+            last_exc = exc
+            break
+
+    if last_exc:
+        logger.warning(f"Tool planning fallback exited without tool calls: {last_exc}")
+    return {"content": "", "tool_calls": []}

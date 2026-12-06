@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { resolveSystemStatus, resolveEffectiveWebSearchMode, BackendHealth } from './App';
+import {
+  resolveSystemStatus,
+  resolveEffectiveWebSearchMode,
+  formatAgentStatusLabel,
+  BackendHealth,
+} from './App';
 
 describe('Application System Status Behavior', () => {
   it('resolves loading state correctly', () => {
@@ -85,5 +90,20 @@ describe('Application System Status Behavior', () => {
     expect(resolveEffectiveWebSearchMode('cloud', 0, 'auto')).toBe('auto');
     expect(resolveEffectiveWebSearchMode('cloud', 0, 'on')).toBe('on');
     expect(resolveEffectiveWebSearchMode('cloud', 0, 'off')).toBe('off');
+  });
+
+  it('formats GitHub MCP and rate-limit agent status labels accurately', () => {
+    expect(
+      formatAgentStatusLabel({ phase: 'routing_github_mcp', repo: 'gpranit16/tark_studio' })
+    ).toBe('Routing to GitHub MCP: gpranit16/tark_studio');
+    expect(
+      formatAgentStatusLabel({ phase: 'calling_github_mcp', tools: ['get_repo_tree', 'list_repo_activity'] })
+    ).toBe('Running GitHub tools: get_repo_tree, list_repo_activity');
+    expect(
+      formatAgentStatusLabel(
+        { phase: 'calling_github_mcp', tools: ['read_file_slice'] },
+        { status: 'rate_limited', reason: 'TPM limit' }
+      )
+    ).toBe('Awaiting Groq token bucket capacity...');
   });
 });

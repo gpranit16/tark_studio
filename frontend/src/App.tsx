@@ -28,6 +28,8 @@ import {
   Globe,
   Menu,
   ChevronDown,
+  GitBranch,
+  KeyRound,
 } from 'lucide-react';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { CitationDrawer } from './components/CitationDrawer';
@@ -62,15 +64,51 @@ export interface CitationItem {
   domain?: string;
   title?: string;
   published_date?: string | null;
-  source_type?: 'web' | 'pdf' | string;
+  source_type?: 'web' | 'pdf' | 'github' | string;
 }
 
 export type WebSearchMode = 'auto' | 'on' | 'off';
 
 export interface AgentStatus {
-  phase: 'checking_intent' | 'searching_web' | 'synthesizing' | 'direct_llm' | 'search_empty' | string;
+  phase:
+    | 'checking_intent'
+    | 'searching_web'
+    | 'routing_github_mcp'
+    | 'calling_github_mcp'
+    | 'synthesizing'
+    | 'direct_llm'
+    | 'search_empty'
+    | string;
   queries?: string[];
+  repo?: string;
+  tools?: string[];
+  step?: number;
   reason?: string;
+}
+
+export interface ToolApprovalRequest {
+  type: string;
+  tool: string;
+  repo: string;
+  arguments: {
+    owner?: string;
+    repo?: string;
+    title?: string;
+    body?: string;
+    [key: string]: any;
+  };
+  thread_id?: string;
+  conversation_id?: string;
+}
+
+export interface GitHubIntegrationStatus {
+  connected: boolean;
+  enabled?: boolean;
+  login?: string | null;
+  name?: string | null;
+  avatar_url?: string | null;
+  scopes?: string[];
+  session_token?: string | null;
 }
 
 export interface DocumentItem {
@@ -119,6 +157,8 @@ export interface BackendTimings {
   intent_ms?: number;
   web_search_ms?: number;
   web_search_used?: boolean;
+  github_mcp_ms?: number;
+  github_mcp_used?: boolean;
   cached?: boolean;
   cache_tier?: string;
   rate_limit?: Record<string, any>;
@@ -149,6 +189,7 @@ export interface ChatMessage {
   agentStatus?: AgentStatus;
   citations?: CitationItem[];
   ragStatus?: RagStatus;
+  pendingApproval?: ToolApprovalRequest | null;
 }
 
 export interface ModelOption {
@@ -207,6 +248,28 @@ export function resolveEffectiveWebSearchMode(
     return 'off';
   }
   return webSearchMode;
+}
+
+export function formatAgentStatusLabel(
+  agentStatus?: AgentStatus,
+  rateLimitStatus?: RateLimitStatus
+): string {
+  if (rateLimitStatus && rateLimitStatus.status !== 'ready') {
+    return 'Awaiting Groq token bucket capacity...';
+  }
+  const phase = agentStatus?.phase;
+  if (phase === 'checking_intent') return 'Analyzing query intent...';
+  if (phase === 'searching_web') {
+    return `Searching the web${agentStatus?.queries?.[0] ? `: "${agentStatus.queries[0]}"` : '...'}`;
+  }
+  if (phase === 'routing_github_mcp') {
+    return `Routing to GitHub MCP${agentStatus?.repo ? `: ${agentStatus.repo}` : '...'}`;
+  }
+  if (phase === 'calling_github_mcp') {
+    return `Running GitHub tools${agentStatus?.tools?.length ? `: ${agentStatus.tools.join(', ')}` : '...'}`;
+  }
+  if (phase === 'synthesizing') return 'Synthesizing grounded answer...';
+  return 'Orchestrating via LangGraph...';
 }
 
 const STARTER_PROMPTS = [
@@ -271,6 +334,106 @@ export default function App() {
     return 'auto';
   });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Per-user GitHub MCP PAT session state (only opaque session token held client-side)
+  const [githubSessionToken, setGithubSessionToken] = useState<string>(() => {
+    return localStorage.getItem('tark_gh_session_token') || '';
+  });
+  const [githubStatus, setGithubStatus] = useState<GitHubIntegrationStatus>({
+    connected: false,
+    enabled: true,
+  });
+  const [isGitHubModalOpen, setIsGitHubModalOpen] = useState(false);
+  const [githubPatInput, setGithubPatInput] = useState('');
+  const [githubConnectError, setGithubConnectError] = useState<string | null>(null);
+  const [isConnectingGitHub, setIsConnectingGitHub] = useState(false);
+  const [approvalTitleDraft, setApprovalTitleDraft] = useState('');
+  const [approvalBodyDraft, setApprovalBodyDraft] = useState('');
+
+  const buildGitHubHeaders = useCallback(
+    (extra: Record<string, string> = {}): Record<string, string> => {
+      const headers: Record<string, string> = { ...extra };
+      if (githubSessionToken) {
+        headers['X-GitHub-Session'] = githubSessionToken;
+      }
+      return headers;
+    },
+    [githubSessionToken]
+  );
+
+  const fetchGitHubStatus = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/v1/integrations/github/status`, {
+        headers: buildGitHubHeaders(),
+        credentials: 'include',
+      });
+      if (res.ok) {
+        const data: GitHubIntegrationStatus = await res.json();
+        setGithubStatus(data);
+        if (!data.connected && githubSessionToken) {
+          localStorage.removeItem('tark_gh_session_token');
+          setGithubSessionToken('');
+        }
+      }
+    } catch {
+      // Ignore transient offline status
+    }
+  }, [API_BASE_URL, buildGitHubHeaders, githubSessionToken]);
+
+  const handleConnectGitHub = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const cleaned = githubPatInput.trim();
+    if (!cleaned || isConnectingGitHub) return;
+    setIsConnectingGitHub(true);
+    setGithubConnectError(null);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/v1/integrations/github/connect`, {
+        method: 'POST',
+        headers: buildGitHubHeaders({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        body: JSON.stringify({ pat: cleaned }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setGithubConnectError(data.detail || 'Failed to verify Personal Access Token.');
+        return;
+      }
+      if (data.session_token) {
+        localStorage.setItem('tark_gh_session_token', data.session_token);
+        setGithubSessionToken(data.session_token);
+      }
+      setGithubStatus({
+        connected: true,
+        enabled: true,
+        login: data.login,
+        name: data.name,
+        avatar_url: data.avatar_url,
+        scopes: data.scopes || [],
+      });
+      setGithubPatInput('');
+      setIsGitHubModalOpen(false);
+    } catch (err: any) {
+      setGithubConnectError(err?.message || 'Network error while connecting GitHub.');
+    } finally {
+      setIsConnectingGitHub(false);
+    }
+  };
+
+  const handleDisconnectGitHub = async () => {
+    try {
+      await fetch(`${API_BASE_URL}/api/v1/integrations/github`, {
+        method: 'DELETE',
+        headers: buildGitHubHeaders(),
+        credentials: 'include',
+      });
+    } catch {
+      // Clear local session state even if offline
+    } finally {
+      localStorage.removeItem('tark_gh_session_token');
+      setGithubSessionToken('');
+      setGithubStatus({ connected: false, enabled: true });
+    }
+  };
 
   const cycleWebSearchMode = () => {
     if (engineMode === 'local' || selectedDocIds.length > 0) return;
@@ -541,6 +704,7 @@ export default function App() {
       .catch(() => {});
 
     fetchDocuments();
+    fetchGitHubStatus();
 
     // Restore active conversation after page refresh or switch
     fetchConversations().then((list) => {
@@ -551,7 +715,7 @@ export default function App() {
         handleNewChat();
       }
     });
-  }, [engineMode, API_BASE_URL, fetchConversations, loadConversation, fetchDocuments]);
+  }, [engineMode, API_BASE_URL, fetchConversations, loadConversation, fetchDocuments, fetchGitHubStatus]);
 
   // Trigger search & tab filter with debounce
   useEffect(() => {
@@ -724,71 +888,35 @@ export default function App() {
     }
   };
 
-  const executeStream = async (history: ChatMessage[], saveUserMessage: boolean = true) => {
-    if (isGenerating || history.length === 0) return;
+  const consumeSSEStream = async (
+    response: Response,
+    assistantMsgId: string,
+    startTime: number,
+    initialText: string = ''
+  ) => {
+    if (!response.ok || !response.body) {
+      throw new Error(`Streaming failed with status: ${response.status}`);
+    }
 
-    const assistantMsgId = `assistant-${Date.now()}`;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let accumulatedText = initialText;
+    let buffer = '';
+    let updateTimeout: any = null;
+    let hasPendingUpdate = false;
 
-    const newAssistantMsg: ChatMessage = {
-      id: assistantMsgId,
-      role: 'assistant',
-      content: '',
+    const flushUpdate = () => {
+      if (hasPendingUpdate) {
+        hasPendingUpdate = false;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantMsgId ? { ...m, content: accumulatedText } : m
+          )
+        );
+      }
     };
 
-    setMessages([...history, newAssistantMsg]);
-    setIsGenerating(true);
-    setGlobalError(null);
-
-    abortControllerRef.current = new AbortController();
-
-    let accumulatedText = '';
-    let updateTimeout: any = null;
-
     try {
-      const startTime = performance.now();
-      const response = await fetch(`${API_BASE_URL}/api/v1/chat/stream`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          conversation_id: activeConversationId || undefined,
-          messages: history.map((m) => ({
-            role: m.role,
-            content: m.content,
-          })),
-          model: selectedModel,
-          temperature: 0.7,
-          save_user_message: saveUserMessage,
-          document_ids: selectedDocIds.length > 0 ? selectedDocIds : undefined,
-          reranker_type: selectedDocIds.length > 0 ? selectedReranker : undefined,
-          web_search_mode: resolveEffectiveWebSearchMode(engineMode, selectedDocIds.length, webSearchMode),
-        }),
-        signal: abortControllerRef.current.signal,
-      });
-
-      if (!response.ok || !response.body) {
-        throw new Error(`Streaming failed with status: ${response.status}`);
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      accumulatedText = '';
-      let buffer = '';
-      updateTimeout = null;
-      let hasPendingUpdate = false;
-
-      const flushUpdate = () => {
-        if (hasPendingUpdate) {
-          hasPendingUpdate = false;
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: accumulatedText } : m
-            )
-          );
-        }
-      };
-
       while (true) {
         const { done, value } = await reader.read();
         if (done) {
@@ -891,6 +1019,21 @@ export default function App() {
                 );
               }
             } catch {}
+          } else if (eventType === 'tool_approval_required' && dataStr) {
+            try {
+              const parsed: ToolApprovalRequest = JSON.parse(dataStr);
+              if (parsed.conversation_id && parsed.conversation_id !== activeConversationId) {
+                setActiveConversationId(parsed.conversation_id);
+                localStorage.setItem('tark_active_conversation_id', parsed.conversation_id);
+              }
+              setApprovalTitleDraft(String(parsed.arguments?.title || ''));
+              setApprovalBodyDraft(String(parsed.arguments?.body || ''));
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId ? { ...m, pendingApproval: parsed } : m
+                )
+              );
+            } catch {}
           } else if (eventType === 'done') {
             clearTimeout(updateTimeout);
             flushUpdate();
@@ -945,8 +1088,8 @@ export default function App() {
         }
       }
     } catch (err: any) {
+      clearTimeout(updateTimeout);
       if (err.name === 'AbortError' || err.name === 'DOMException' || String(err.message).toLowerCase().includes('abort')) {
-        clearTimeout(updateTimeout);
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantMsgId
@@ -960,22 +1103,121 @@ export default function App() {
           )
         );
       } else {
-        const errorText = engineMode === 'local'
-          ? `*[Local Sovereign Engine is offline. To use your RTX 3050 GPU, start backend in terminal: \`cd backend && python run.py\`]*`
-          : `*[Error connecting to TARK inference engine: ${err.message}]*`;
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantMsgId
-              ? { ...m, content: errorText }
-              : m
-          )
-        );
-        setGlobalError(
-          engineMode === 'local'
-            ? 'Local engine offline — start backend: cd backend && python run.py'
-            : `Inference connection error: ${err.message}`
-        );
+        throw err;
       }
+    }
+  };
+
+  const handleToolApprovalResume = async (
+    assistantMsgId: string,
+    approval: ToolApprovalRequest,
+    approved: boolean
+  ) => {
+    if (isGenerating) return;
+    const convId = approval.conversation_id || activeConversationId;
+    if (!convId) return;
+
+    setMessages((prev) =>
+      prev.map((m) => (m.id === assistantMsgId ? { ...m, pendingApproval: null } : m))
+    );
+    setIsGenerating(true);
+    setGlobalError(null);
+    abortControllerRef.current = new AbortController();
+
+    try {
+      const startTime = performance.now();
+      const response = await fetch(`${API_BASE_URL}/api/v1/chat/resume`, {
+        method: 'POST',
+        headers: buildGitHubHeaders({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        body: JSON.stringify({
+          conversation_id: convId,
+          approved,
+          arguments: approved
+            ? {
+                ...approval.arguments,
+                title: approvalTitleDraft.trim() || approval.arguments?.title || '',
+                body: approvalBodyDraft,
+              }
+            : undefined,
+          model: selectedModel,
+          temperature: 0.7,
+        }),
+        signal: abortControllerRef.current.signal,
+      });
+      await consumeSSEStream(response, assistantMsgId, startTime);
+    } catch (err: any) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantMsgId
+            ? { ...m, content: `*[Error resuming GitHub action: ${err.message}]*` }
+            : m
+        )
+      );
+      setGlobalError(`GitHub action resume error: ${err.message}`);
+    } finally {
+      setIsGenerating(false);
+      abortControllerRef.current = null;
+      fetchConversations();
+    }
+  };
+
+  const executeStream = async (history: ChatMessage[], saveUserMessage: boolean = true) => {
+    if (isGenerating || history.length === 0) return;
+
+    const assistantMsgId = `assistant-${Date.now()}`;
+
+    const newAssistantMsg: ChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      content: '',
+    };
+
+    setMessages([...history, newAssistantMsg]);
+    setIsGenerating(true);
+    setGlobalError(null);
+
+    abortControllerRef.current = new AbortController();
+
+    try {
+      const startTime = performance.now();
+      const response = await fetch(`${API_BASE_URL}/api/v1/chat/stream`, {
+        method: 'POST',
+        headers: buildGitHubHeaders({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        body: JSON.stringify({
+          conversation_id: activeConversationId || undefined,
+          messages: history.map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
+          model: selectedModel,
+          temperature: 0.7,
+          save_user_message: saveUserMessage,
+          document_ids: selectedDocIds.length > 0 ? selectedDocIds : undefined,
+          reranker_type: selectedDocIds.length > 0 ? selectedReranker : undefined,
+          web_search_mode: resolveEffectiveWebSearchMode(engineMode, selectedDocIds.length, webSearchMode),
+        }),
+        signal: abortControllerRef.current.signal,
+      });
+
+      await consumeSSEStream(response, assistantMsgId, startTime);
+    } catch (err: any) {
+      const errorText = engineMode === 'local'
+        ? `*[Local Sovereign Engine is offline. To use your RTX 3050 GPU, start backend in terminal: \`cd backend && python run.py\`]*`
+        : `*[Error connecting to TARK inference engine: ${err.message}]*`;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantMsgId
+            ? { ...m, content: errorText }
+            : m
+        )
+      );
+      setGlobalError(
+        engineMode === 'local'
+          ? 'Local engine offline — start backend: cd backend && python run.py'
+          : `Inference connection error: ${err.message}`
+      );
     } finally {
       setIsGenerating(false);
       abortControllerRef.current = null;
@@ -1436,6 +1678,48 @@ export default function App() {
                   : displayModels.find((m) => m.id === selectedModel)?.name || selectedModel}
               </div>
             </div>
+
+            <div className="border-t border-[#262E24] pt-2 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 text-[#F1EEE6] font-medium min-w-0">
+                  <span
+                    className={`inline-block w-2 h-2 rounded-full flex-shrink-0 ${
+                      engineMode === 'local'
+                        ? 'bg-[#929B89]'
+                        : githubStatus.connected
+                        ? 'bg-emerald-400'
+                        : 'bg-[#8C9684]'
+                    }`}
+                  />
+                  <span className="truncate">
+                    {githubStatus.connected && githubStatus.login ? `@${githubStatus.login}` : 'GitHub MCP'}
+                  </span>
+                </span>
+                {engineMode === 'local' ? (
+                  <span className="text-[10px] text-[#929B89]">Paused (0B)</span>
+                ) : githubStatus.connected ? (
+                  <button
+                    type="button"
+                    onClick={handleDisconnectGitHub}
+                    className="text-[10px] font-semibold text-[#929B89] hover:text-red-400 transition-colors cursor-pointer"
+                    title="Disconnect your GitHub PAT session"
+                  >
+                    Disconnect
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGithubConnectError(null);
+                      setIsGitHubModalOpen(true);
+                    }}
+                    className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-[#E59A64]/60 text-[#E59A64] hover:bg-[#E59A64]/15 transition-colors cursor-pointer"
+                  >
+                    Connect PAT
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       </aside>
@@ -1763,7 +2047,69 @@ export default function App() {
                       >
                         {/* Message Content */}
                         {isAssistant ? (
-                          msg.content ? (
+                          msg.pendingApproval ? (
+                            /* HITL GitHub Write Approval Card */
+                            <div
+                              data-testid="github-approval-card"
+                              className="rounded-lg bg-[#10130F] border border-[#E59A64] p-3.5 sm:p-4 space-y-3 shadow-[3px_3px_0px_0px_#E59A64]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <GitBranch size={15} className="text-[#E59A64]" />
+                                  <span className="font-mono text-xs font-semibold text-[#F1EEE6] uppercase tracking-wider">
+                                    Approval Required • {msg.pendingApproval.tool}
+                                  </span>
+                                </div>
+                                <span className="px-2 py-0.5 rounded bg-[#20271F] border border-[#394336] font-mono text-[10px] text-[#A5B49A]">
+                                  {msg.pendingApproval.repo}
+                                </span>
+                              </div>
+
+                              <div className="space-y-2">
+                                <div>
+                                  <label className="block font-mono text-[10px] text-[#929B89] uppercase mb-1">
+                                    Issue Title
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={approvalTitleDraft}
+                                    onChange={(e) => setApprovalTitleDraft(e.target.value)}
+                                    className="w-full bg-[#171C17] border border-[#394336] focus:border-[#E59A64] rounded px-2.5 py-1.5 text-xs text-[#F1EEE6] font-sans focus:outline-none"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block font-mono text-[10px] text-[#929B89] uppercase mb-1">
+                                    Issue Body
+                                  </label>
+                                  <textarea
+                                    rows={3}
+                                    value={approvalBodyDraft}
+                                    onChange={(e) => setApprovalBodyDraft(e.target.value)}
+                                    className="w-full bg-[#171C17] border border-[#394336] focus:border-[#E59A64] rounded px-2.5 py-1.5 text-xs text-[#F1EEE6] font-sans focus:outline-none resize-y"
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-end gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  disabled={isGenerating}
+                                  onClick={() => handleToolApprovalResume(msg.id, msg.pendingApproval!, false)}
+                                  className="px-3 py-1.5 rounded text-xs font-mono bg-[#20271F] border border-[#394336] text-[#B7BDAE] hover:text-[#F1EEE6] hover:border-red-400/70 transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isGenerating || !approvalTitleDraft.trim()}
+                                  onClick={() => handleToolApprovalResume(msg.id, msg.pendingApproval!, true)}
+                                  className="px-3.5 py-1.5 rounded text-xs font-mono font-semibold bg-[#E59A64] hover:bg-[#F0AB78] text-[#10130F] transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  Approve &amp; Create Issue
+                                </button>
+                              </div>
+                            </div>
+                          ) : msg.content ? (
                             <MarkdownRenderer
                               content={msg.content}
                               onCitationClick={(label) =>
@@ -1794,15 +2140,7 @@ export default function App() {
                                   style={{ animationDelay: '0.3s' }}
                                 />
                                 <span className="ml-2 text-[#929B89]">
-                                  {msg.rateLimitStatus && msg.rateLimitStatus.status !== 'ready'
-                                    ? 'Awaiting Groq token bucket capacity...'
-                                    : msg.agentStatus?.phase === 'checking_intent'
-                                    ? 'Analyzing query intent...'
-                                    : msg.agentStatus?.phase === 'searching_web'
-                                    ? `Searching the web${msg.agentStatus.queries?.[0] ? `: "${msg.agentStatus.queries[0]}"` : '...'}`
-                                    : msg.agentStatus?.phase === 'synthesizing'
-                                    ? 'Synthesizing grounded answer from web sources...'
-                                    : 'Orchestrating via LangGraph...'}
+                                  {formatAgentStatusLabel(msg.agentStatus, msg.rateLimitStatus)}
                                 </span>
                               </div>
                             </div>
@@ -1918,6 +2256,12 @@ export default function App() {
                                     <span>Web: <span className="text-[#E59A64]">{msg.backendTimings.web_search_ms}ms</span></span>
                                   </>
                                 )}
+                                {msg.backendTimings.github_mcp_ms !== undefined && msg.backendTimings.github_mcp_ms > 0 && (
+                                  <>
+                                    <span className="text-[#394336]">•</span>
+                                    <span>GitHub: <span className="text-[#E59A64]">{msg.backendTimings.github_mcp_ms}ms</span></span>
+                                  </>
+                                )}
                                 {msg.backendTimings.cached && (
                                   <>
                                     <span className="text-[#394336]">•</span>
@@ -2013,7 +2357,8 @@ export default function App() {
                             </div>
                             <div className="flex flex-wrap gap-1.5">
                               {msg.citations.map((cite, cIdx) => {
-                                const isWeb = cite.source_type === 'web' && !!cite.url;
+                                const isGitHub = cite.source_type === 'github';
+                                const isExternal = (cite.source_type === 'web' || isGitHub) && !!cite.url;
                                 return (
                                   <div key={cIdx} className="inline-flex items-center">
                                     <button
@@ -2024,25 +2369,29 @@ export default function App() {
                                         setPreviewDrawerOpen(true);
                                       }}
                                       className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono bg-[#10130F] border border-[#394336] text-[#E59A64] hover:border-ember-copper hover:bg-[#20271F] transition-all cursor-pointer shadow-xs active:scale-95 group ${
-                                        isWeb ? 'rounded-l border-r-0' : 'rounded'
+                                        isExternal ? 'rounded-l border-r-0' : 'rounded'
                                       }`}
                                       title={
-                                        isWeb
+                                        isGitHub
+                                          ? `Inspect GitHub source: ${cite.heading || cite.citation_label}`
+                                          : isExternal
                                           ? `Preview web snippet from ${cite.domain || cite.document_name}`
                                           : `Click to preview passage from ${cite.document_name}`
                                       }
                                     >
-                                      {isWeb ? (
+                                      {isGitHub ? (
+                                        <GitBranch size={11} className="text-[#A5B49A] group-hover:text-ember-copper transition-colors" />
+                                      ) : isExternal ? (
                                         <Globe size={11} className="text-[#A5B49A] group-hover:text-ember-copper transition-colors" />
                                       ) : (
                                         <FileText size={11} className="text-[#A5B49A] group-hover:text-ember-copper transition-colors" />
                                       )}
                                       <span className="max-w-[175px] sm:max-w-[220px] truncate">{cite.citation_label}</span>
-                                      {!isWeb && (
+                                      {!isExternal && (
                                         <span className="text-[10px] text-[#A5B49A] opacity-70 group-hover:opacity-100">↗</span>
                                       )}
                                     </button>
-                                    {isWeb && cite.url && (
+                                    {isExternal && cite.url && (
                                       <a
                                         href={cite.url}
                                         target="_blank"
@@ -2551,6 +2900,76 @@ export default function App() {
         citations={previewCitations}
         initialIndex={previewInitialIndex}
       />
+
+      {/* Per-User GitHub PAT Connect Modal */}
+      {isGitHubModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3">
+          <div className="w-full max-w-md bg-[#171C17] border border-[#394336] rounded-xl shadow-[6px_6px_0px_0px_#E59A64] overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3.5 border-b border-[#394336] bg-[#10130F]">
+              <div className="flex items-center gap-2">
+                <KeyRound size={16} className="text-[#E59A64]" />
+                <h3 className="font-sans font-bold text-sm text-[#F1EEE6]">
+                  Connect GitHub MCP (Personal Access Token)
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsGitHubModalOpen(false)}
+                className="w-7 h-7 rounded bg-[#20271F] border border-[#394336] text-[#929B89] hover:text-[#F1EEE6] flex items-center justify-center cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <form onSubmit={handleConnectGitHub} className="p-4 space-y-3.5 font-sans">
+              <p className="text-xs text-[#B7BDAE] leading-relaxed">
+                Paste a GitHub Fine-Grained PAT to inspect your repositories, commits, pull requests, and code slices.
+                Your token is Fernet-encrypted server-side per session and never exposed to LLM prompts or chat logs.
+              </p>
+
+              <div className="space-y-1.5">
+                <label className="block font-mono text-[10px] uppercase tracking-wider text-[#A5B49A]">
+                  GitHub Personal Access Token
+                </label>
+                <input
+                  type="password"
+                  value={githubPatInput}
+                  onChange={(e) => setGithubPatInput(e.target.value)}
+                  placeholder="github_pat_... or ghp_..."
+                  autoFocus
+                  className="w-full bg-[#10130F] border border-[#394336] focus:border-[#E59A64] rounded-lg px-3 py-2 text-xs font-mono text-[#F1EEE6] placeholder-[#929B89]/60 focus:outline-none"
+                />
+                <p className="text-[10px] font-mono text-[#929B89]">
+                  Recommended read permissions: Metadata, Contents, Pull Requests (+ Issues for HITL issue creation).
+                </p>
+              </div>
+
+              {githubConnectError && (
+                <div className="px-3 py-2 rounded bg-red-950/40 border border-red-500/45 text-xs font-mono text-red-300">
+                  {githubConnectError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setIsGitHubModalOpen(false)}
+                  className="px-3 py-1.5 rounded text-xs font-mono bg-[#20271F] border border-[#394336] text-[#B7BDAE] hover:text-[#F1EEE6] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isConnectingGitHub || githubPatInput.trim().length < 10}
+                  className="px-4 py-1.5 rounded text-xs font-mono font-semibold bg-[#E59A64] hover:bg-[#F0AB78] text-[#10130F] transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {isConnectingGitHub ? 'Verifying...' : 'Verify & Connect'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

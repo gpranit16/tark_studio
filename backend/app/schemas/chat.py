@@ -27,6 +27,15 @@ class ChatStreamRequest(BaseModel):
     )
 
 
+class ChatResumeRequest(BaseModel):
+    """Payload to resume an interrupted LangGraph HITL write approval turn."""
+    conversation_id: uuid.UUID
+    approved: bool
+    arguments: Optional[dict] = None
+    model: Optional[str] = None
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+
+
 class MessageResponse(BaseModel):
     """Stored message response representation."""
     model_config = ConfigDict(from_attributes=True)

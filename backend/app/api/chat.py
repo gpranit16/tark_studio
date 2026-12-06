@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 
 from app.database import async_session_factory, Conversation, Message
 from app.schemas.chat import (
+    ChatResumeRequest,
     ChatStreamRequest,
     ConversationCreateRequest,
     ConversationUpdateRequest,
@@ -28,6 +29,7 @@ from app.schemas.chat import (
 from app.config import settings
 from app.ai.providers import SUPPORTED_MODELS, resolve_provider
 from app.ai.graph import stream_chat_workflow, generate_chat_title
+from app.api.integrations import extract_github_session_token
 from app.rag.cache import redis_cache, normalize_query
 from app.rag.embeddings import embeddings_client
 
@@ -474,6 +476,8 @@ async def _persisting_stream_generator(
     reranker_type: Optional[str] = None,
     save_user_message: bool = True,
     web_search_mode: str = "off",
+    github_session_token: Optional[str] = None,
+    resume_payload: Optional[dict] = None,
 ):
     """Wraps stream_chat_workflow with fail-open L1 answer cache and PostgreSQL persistence."""
     start_time = time.perf_counter()
@@ -482,8 +486,9 @@ async def _persisting_stream_generator(
     accumulated_rag_status: Optional[dict] = None
     was_cancelled = False
     is_completed = False
+    awaiting_approval = False
     from_cache = False
-    used_web_search = False
+    used_external_agent = False
     norm_q = normalize_query(user_content)
     prior_user_norms = {
         normalize_query(m.get("content", ""))
@@ -495,8 +500,14 @@ async def _persisting_stream_generator(
     is_cacheable = bool(norm_q) and (len(formatted_messages) == 1 or norm_q in prior_user_norms)
 
     try:
-        # 1. Fail-open L1 exact + L2 entity-guarded semantic cache lookup (bypassed on Retry or forced Web ON)
-        if is_cacheable and save_user_message and web_search_mode != "on":
+        # 1. Fail-open L1 exact + L2 entity-guarded semantic cache lookup (bypassed on Retry, Web ON, GitHub PAT, or Resume)
+        if (
+            resume_payload is None
+            and is_cacheable
+            and save_user_message
+            and web_search_mode != "on"
+            and not github_session_token
+        ):
             cached = await redis_cache.get_cached_answer(
                 provider=provider,
                 model=model,
@@ -588,6 +599,8 @@ async def _persisting_stream_generator(
             document_ids=document_ids,
             reranker_type=reranker_type,
             web_search_mode=web_search_mode,
+            github_session_token=github_session_token,
+            resume_payload=resume_payload,
         )
 
         async for chunk_str in stream:
@@ -606,8 +619,8 @@ async def _persisting_stream_generator(
                         accumulated_citations = parsed["citations"]
                     if isinstance(parsed.get("rag_status"), dict):
                         accumulated_rag_status = parsed["rag_status"]
-                        if accumulated_rag_status.get("web_search"):
-                            used_web_search = True
+                        if accumulated_rag_status.get("web_search") or accumulated_rag_status.get("github_mcp"):
+                            used_external_agent = True
                 except Exception:
                     pass
             elif "event: token" in chunk_str and "data: " in chunk_str:
@@ -618,12 +631,15 @@ async def _persisting_stream_generator(
                         accumulated_assistant_tokens.append(parsed["delta"])
                 except Exception:
                     pass
+            elif "event: tool_approval_required" in chunk_str:
+                awaiting_approval = True
             elif "event: done" in chunk_str and "data: " in chunk_str:
                 try:
                     data_part = chunk_str.split("data: ", 1)[1].strip()
                     parsed = json.loads(data_part)
-                    if (parsed.get("timings") or {}).get("web_search_used"):
-                        used_web_search = True
+                    timings_obj = parsed.get("timings") or {}
+                    if timings_obj.get("web_search_used") or timings_obj.get("github_mcp_used"):
+                        used_external_agent = True
                     if parsed.get("status") == "completed":
                         is_completed = True
                     elif parsed.get("status") in ("cancelled", "abort"):
@@ -640,10 +656,10 @@ async def _persisting_stream_generator(
 
     finally:
         # CRITICAL: Do NOT save incomplete assistant responses as completed messages!
-        if was_cancelled or not is_completed:
+        if was_cancelled or awaiting_approval or not is_completed:
             logger.info(
-                f"Stream was cancelled or incomplete for conversation {conversation_id}. "
-                "Discarding partial response without persisting to PostgreSQL."
+                f"Stream paused/incomplete for conversation {conversation_id} "
+                f"(awaiting_approval={awaiting_approval}, cancelled={was_cancelled}). Skipping final save."
             )
             return
 
@@ -652,8 +668,15 @@ async def _persisting_stream_generator(
         full_response = "".join(accumulated_assistant_tokens).strip()
 
         if full_response:
-            # Non-blocking write-behind to Redis L1/L2 cache (never cache live web answers into 24h cache)
-            if is_cacheable and not from_cache and not used_web_search and web_search_mode != "on" and redis_cache.is_enabled:
+            # Non-blocking write-behind to Redis L1/L2 cache (never cache live web/GitHub answers into 24h cache)
+            if (
+                resume_payload is None
+                and is_cacheable
+                and not from_cache
+                and not used_external_agent
+                and web_search_mode != "on"
+                and redis_cache.is_enabled
+            ):
                 _schedule_cache_write(
                     redis_cache.set_cached_answer(
                         provider=provider,
@@ -717,6 +740,7 @@ async def chat_stream(payload: ChatStreamRequest, request: Request):
         asyncio.create_task(_persist_user_turn(conv_id, latest_user_message, payload.model, provider))
 
     doc_ids_str = [str(d) for d in payload.document_ids] if payload.document_ids else None
+    github_session_token = extract_github_session_token(request)
 
     return StreamingResponse(
         _persisting_stream_generator(
@@ -731,6 +755,51 @@ async def chat_stream(payload: ChatStreamRequest, request: Request):
             reranker_type=payload.reranker_type,
             save_user_message=payload.save_user_message,
             web_search_mode=payload.web_search_mode,
+            github_session_token=github_session_token,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/chat/resume")
+async def chat_resume(payload: ChatResumeRequest, request: Request):
+    """Resume an interrupted LangGraph HITL approval thread and stream the remaining response."""
+    model = payload.model or "openai/gpt-oss-120b"
+    if not payload.model:
+        try:
+            async with async_session_factory() as session:
+                conv = (
+                    await session.execute(select(Conversation).where(Conversation.id == payload.conversation_id))
+                ).scalar_one_or_none()
+                if conv and conv.model_id:
+                    model = conv.model_id
+        except Exception:
+            pass
+
+    provider = resolve_provider(model)
+    github_session_token = extract_github_session_token(request)
+    resume_payload: dict = {"approved": payload.approved}
+    if payload.arguments is not None:
+        resume_payload["arguments"] = payload.arguments
+
+    return StreamingResponse(
+        _persisting_stream_generator(
+            conversation_id=payload.conversation_id,
+            user_content="",
+            model=model,
+            provider=provider,
+            formatted_messages=[],
+            temperature=payload.temperature,
+            request=request,
+            save_user_message=False,
+            web_search_mode="off",
+            github_session_token=github_session_token,
+            resume_payload=resume_payload,
         ),
         media_type="text/event-stream",
         headers={

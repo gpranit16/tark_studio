@@ -95,6 +95,22 @@ class DocumentChunk(Base):
     document = relationship("Document", back_populates="chunks")
 
 
+class GitHubConnection(Base):
+    """Per-session encrypted GitHub PAT connection metadata (PAT never stored in plaintext)."""
+    __tablename__ = "github_connections"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    session_key_hash = Column(String(64), nullable=False, unique=True, index=True)
+    github_login = Column(String(100), nullable=False)
+    github_name = Column(String(200), nullable=True)
+    avatar_url = Column(Text, nullable=True)
+    scopes = Column(JSONB, default=list, nullable=False)
+    encrypted_pat = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+    last_used_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 # Asynchronous SQLAlchemy engine
 engine: AsyncEngine = create_async_engine(
     settings.async_database_url,
